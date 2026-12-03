@@ -507,8 +507,8 @@ class FullScreenScaleMode extends flixel.system.scaleModes.BaseScaleMode
   static function set_enabled(Value:Bool):Bool
   {
     if (ratioAxis == FlxAxes.X #if android
-      && (extension.androidtools.os.Build.VERSION.SDK_INT >= extension.androidtools.os.Build.VERSION_CODES.P
-        || extension.androidtools.Tools.isTablet()) #end)
+      && (androidmanager.os.Build.VERSION.SDK_INT >= androidmanager.os.Build.VERSION_CODES.P
+        || androidmanager.Tools.isTablet()) #end)
     {
       enabled = Value;
     }

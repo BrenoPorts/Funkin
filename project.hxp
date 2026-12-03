@@ -123,6 +123,12 @@ class Project extends HXProject
    */
   static var astcExcludes:Array<String> = [];
 
+  static final APK_MODS_SOURCE:String = "mods";
+
+  static final APK_MODS_LIBRARY:String = "apkmods";
+
+  static final APK_MODS_INDEX:String = "apkmods.idx";
+
   //
   // BUILD SCRIPTS
   //
@@ -518,6 +524,8 @@ class Project extends HXProject
    * This requires the hxvlc library on desktop platforms.
    */
   static final FEATURE_VIDEO_SUBTITLES:FeatureFlag = "FEATURE_VIDEO_SUBTITLES";
+
+  static final FEATURE_APK_MODS:FeatureFlag = "FEATURE_APK_MODS";
 
   /**
    * `-DFEATURE_DEBUG_DISPLAY`
@@ -928,6 +936,8 @@ class Project extends HXProject
     // It's kept off for desktop due to the low ASTC support on desktop GPUs (which seem to be only among Intergrated Graphics).
     FEATURE_COMPRESSED_TEXTURES.apply(this, isMobile() && isRelease() && !isIOSSimulator());
 
+    FEATURE_APK_MODS.apply(this, isAndroid());
+
     // Turns the debug display off if you are on a non debug mobile build
     // Desktop (Native and Web) always has it | Used for mobile debugging purposes
     FEATURE_DEBUG_DISPLAY.apply(this, !isMobile() || FEATURE_DEBUG_FUNCTIONS.isEnabled(this));
@@ -1312,7 +1322,7 @@ class Project extends HXProject
 
     if (isAndroid())
     {
-      addHaxelib('extension-androidtools'); // Android Functions
+      addHaxelib('android-manager'); // Android Functions
     }
 
     if (isLinux())
@@ -1472,6 +1482,11 @@ class Project extends HXProject
     addAsset("LICENSE.md", "LICENSE.md", "art", shouldEmbedArt);
     addAsset("CHANGELOG.md", "CHANGELOG.md", "art", shouldEmbedArt);
 
+    if (FEATURE_APK_MODS.isEnabled(this))
+    {
+      configureApkMods();
+    }
+
     if (shouldEmbed)
     {
       info('Done embedding assets.');
@@ -1480,6 +1495,68 @@ class Project extends HXProject
     {
       info('Done including assets.');
     }
+  }
+
+  function configureApkMods():Void
+  {
+    if (!FileSystem.exists(APK_MODS_SOURCE) || !FileSystem.isDirectory(APK_MODS_SOURCE))
+    {
+      info('No "${APK_MODS_SOURCE}" folder found, the APK will not contain mods.');
+      return;
+    }
+
+    addAssetLibrary(APK_MODS_LIBRARY, false, false);
+
+    var entries:Array<String> = [];
+    collectApkMods(APK_MODS_SOURCE, entries);
+
+    var indexDir:String = Path.join(["export", "apkmods"]);
+    if (!FileSystem.exists(indexDir)) FileSystem.createDirectory(indexDir);
+
+    var indexPath:String = Path.join([indexDir, APK_MODS_INDEX]);
+    File.saveContent(indexPath, entries.join("\n"));
+    addRawAsset(indexPath, APK_MODS_INDEX, APK_MODS_LIBRARY);
+
+    info('Packed ${entries.length} mod files into the APK.');
+  }
+
+  function collectApkMods(dir:String, entries:Array<String>):Void
+  {
+    var names:Array<String> = FileSystem.readDirectory(dir);
+    names.sort((a, b) -> a < b ? -1 : (a > b ? 1 : 0));
+
+    for (name in names)
+    {
+      if (name.startsWith(".")) continue;
+
+      var source:String = '${dir}/${name}';
+      if (FileSystem.isDirectory(source))
+      {
+        collectApkMods(source, entries);
+        continue;
+      }
+
+      var stored:String = encodeApkModPath(source);
+      addRawAsset(source, stored, APK_MODS_LIBRARY);
+      entries.push(stored == source ? source : '${source}\t${stored}');
+    }
+  }
+
+  function encodeApkModPath(path:String):String
+  {
+    var parts:Array<String> = path.split("/");
+    for (i in 0...parts.length - 1)
+    {
+      if (parts[i].startsWith("_")) parts[i] = "@" + parts[i];
+    }
+    return parts.join("/");
+  }
+
+  function addRawAsset(path:String, rename:String, library:String):Void
+  {
+    var asset = new Asset(path, rename, null, false, true);
+    asset.library = library;
+    this.assets.push(asset);
   }
 
   function clearAssets():Void

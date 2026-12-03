@@ -27,9 +27,11 @@
       "url": "https://github.com/FunkinCrew/extension-agesignals"
     },
     {
-      "name": "extension-androidtools",
-      "type": "haxelib",
-      "version": "2.2.2"
+      "name": "android-manager",
+      "type": "git",
+      "dir": null,
+      "ref": "896b408a2407012495adb24cabb1b44d761be739",
+      "url": "https://github.com/MultiSliceCrew/android-manager"
     },
     {
       "name": "dox",

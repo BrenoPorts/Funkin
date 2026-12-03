@@ -248,10 +248,17 @@ class PolymodHandler
   static function buildFileSystem():polymod.fs.ZipFileSystem
   {
     polymod.Polymod.onError = PolymodErrorHandler.onPolymodError;
+    #if (android && FEATURE_APK_MODS)
+    return new funkin.modding.ApkModFileSystem({
+      modRoot: MOD_FOLDER,
+      autoScan: true
+    });
+    #else
     return new ZipFileSystem({
       modRoot: MOD_FOLDER,
       autoScan: true
     });
+    #end
   }
 
   static function buildImports():Void

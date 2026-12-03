@@ -1,0 +1,312 @@
+name: Android Build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.github/ISSUE_TEMPLATE/**'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build-type:
+        type: choice
+        description: Build type
+        options: [release, debug]
+        default: release
+      exclude-armv7:
+        type: boolean
+        description: Build only arm64-v8a
+        default: false
+      optimize-assets:
+        type: boolean
+        description: Minify JSON and XML of the base game assets too
+        default: true
+      extra-defines:
+        type: string
+        description: Extra compile defines
+        default: ''
+      clean-caches:
+        type: boolean
+        description: Ignore incremental caches (hxcpp, astc, optimizer)
+        default: false
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HAXE_VERSION: 4.3.7
+  JAVA_VERSION: '17'
+  NDK_VERSION: 29.0.13113456
+  BUILD_TOOLS_VERSION: 35.0.0
+  PLATFORM_VERSION: android-35
+  CACHE_VERSION: v1
+  BUILD_TYPE: ${{ github.event.inputs.build-type || 'release' }}
+  HXCPP_COMPILE_CACHE: ${{ github.workspace }}/.cache/hxcpp
+  HXCPP_CACHE_MB: '6144'
+  FUNKIN_OPTIMIZER_CACHE: ${{ github.workspace }}/.cache/funkin-optimizer
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/local/lib/node_modules /usr/share/swift
+          sudo docker image prune --all --force > /dev/null 2>&1 || true
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          lfs: false
+
+      - name: Compute cache keys
+        id: keys
+        run: |
+          echo "hmm=$(sha256sum hmm.json | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "assets=$(git -C assets rev-parse HEAD 2>/dev/null || echo none)" >> "$GITHUB_OUTPUT"
+          echo "astc=$(cat astc-compression-data.json hmm.json | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "optimizer=$(cat tools/optimizer/core/Cargo.lock tools/optimizer/core/src/*.rs tools/optimizer/config.json | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+          echo "ndk-dir=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event.inputs.exclude-armv7 }}" = "true" ]; then
+            echo "abis=arm64" >> "$GITHUB_OUTPUT"
+          else
+            echo "abis=arm64-armv7" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Restore Android NDK
+        id: cache-ndk
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.keys.outputs.ndk-dir }}
+          key: ndk-${{ runner.os }}-${{ env.NDK_VERSION }}
+
+      - name: Install Android SDK packages
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          PACKAGES=("platforms;${PLATFORM_VERSION}" "build-tools;${BUILD_TOOLS_VERSION}" "platform-tools")
+          if [ "${{ steps.cache-ndk.outputs.cache-hit }}" != "true" ]; then
+            PACKAGES+=("ndk;${NDK_VERSION}")
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install "${PACKAGES[@]}" > /dev/null
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Restore Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ env.CACHE_VERSION }}-${{ steps.keys.outputs.hmm }}-${{ steps.keys.outputs.week }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ env.CACHE_VERSION }}-${{ steps.keys.outputs.hmm }}-
+            gradle-${{ runner.os }}-${{ env.CACHE_VERSION }}-
+
+      - name: Setup Haxe
+        uses: funkincrew/ci-haxe@v3.2.7
+        with:
+          haxe-version: ${{ env.HAXE_VERSION }}
+
+      - name: Configure haxelib
+        run: |
+          haxelib fixrepo --global || true
+          haxelib --never --global install haxelib 4.1.0
+          haxelib --global set haxelib 4.1.0
+          haxelib --global remove hmm || true
+          haxelib --never --global git haxelib https://github.com/FunkinCrew/haxelib.git funkin-patches --skip-dependencies
+          haxelib --never --global git hmm https://github.com/FunkinCrew/hmm funkin-patches
+          haxelib --never newrepo
+          echo "HAXEPATH=$(haxelib config)" >> "$GITHUB_ENV"
+
+      - name: Restore haxelib dependencies
+        id: cache-haxelib
+        uses: actions/cache@v4
+        with:
+          path: .haxelib
+          key: haxelib-android-${{ env.CACHE_VERSION }}-${{ steps.keys.outputs.hmm }}-ndk${{ env.NDK_VERSION }}
+
+      - name: Install haxelib dependencies
+        if: steps.cache-haxelib.outputs.cache-hit != 'true'
+        run: |
+          git config --global advice.detachedHead false
+          haxelib --global run hmm install -q
+
+      - name: Build hxcpp tools
+        run: |
+          if [ ! -f .haxelib/hxcpp/git/hxcpp.n ]; then
+            pushd .haxelib/hxcpp/git/tools/hxcpp
+            haxe compile.hxml
+            popd
+          fi
+
+      - name: Configure lime
+        run: |
+          haxelib --always run lime setup > /dev/null || true
+          haxelib run lime config ANDROID_SDK "$ANDROID_HOME"
+          haxelib run lime config ANDROID_NDK_ROOT "$ANDROID_NDK_ROOT"
+          haxelib run lime config JAVA_HOME "$JAVA_HOME"
+          haxelib run lime config ANDROID_SETUP true
+
+      - name: Rebuild lime for Android
+        run: |
+          NDLL=.haxelib/lime/git/ndll/Android
+          if [ ! -f "$NDLL/liblime-64.so" ] || [ ! -f "$NDLL/liblime-v7.so" ]; then
+            haxelib run lime rebuild hxcpp
+            haxelib run lime rebuild android -release
+          fi
+          ls -la "$NDLL"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/optimizer/core -> target
+          shared-key: funkin-optimizer
+
+      - name: Build optimizer core
+        run: cargo build --release --locked --manifest-path tools/optimizer/core/Cargo.toml
+
+      - name: Restore optimizer cache
+        if: github.event.inputs.clean-caches != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/funkin-optimizer
+          key: optimizer-${{ env.CACHE_VERSION }}-${{ steps.keys.outputs.optimizer }}-${{ github.sha }}
+          restore-keys: |
+            optimizer-${{ env.CACHE_VERSION }}-${{ steps.keys.outputs.optimizer }}-
+            optimizer-${{ env.CACHE_VERSION }}-
+
+      - name: Optimize mods and assets
+        run: |
+          ARGS=(--report export/optimizer-report.json)
+          if [ "${{ github.event.inputs.optimize-assets || 'true' }}" = "true" ]; then
+            ARGS+=(--target assets:json,xml)
+          fi
+          python3 tools/optimizer/optimize.py "${ARGS[@]}"
+
+      - name: Save optimizer cache
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/funkin-optimizer
+          key: optimizer-${{ env.CACHE_VERSION }}-${{ steps.keys.outputs.optimizer }}-${{ github.sha }}
+
+      - name: Restore ASTC textures
+        if: env.BUILD_TYPE == 'release' && github.event.inputs.clean-caches != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: astc-textures
+          key: astc-${{ env.CACHE_VERSION }}-${{ steps.keys.outputs.astc }}-${{ steps.keys.outputs.assets }}
+          restore-keys: |
+            astc-${{ env.CACHE_VERSION }}-${{ steps.keys.outputs.astc }}-
+            astc-${{ env.CACHE_VERSION }}-
+
+      - name: Restore hxcpp compile cache
+        if: github.event.inputs.clean-caches != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/hxcpp
+          key: hxcpp-android-${{ env.CACHE_VERSION }}-${{ env.BUILD_TYPE }}-${{ steps.keys.outputs.abis }}-${{ steps.keys.outputs.hmm }}-${{ github.sha }}
+          restore-keys: |
+            hxcpp-android-${{ env.CACHE_VERSION }}-${{ env.BUILD_TYPE }}-${{ steps.keys.outputs.abis }}-${{ steps.keys.outputs.hmm }}-
+            hxcpp-android-${{ env.CACHE_VERSION }}-${{ env.BUILD_TYPE }}-${{ steps.keys.outputs.abis }}-
+
+      - name: Prepare signing and environment
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          API_NG_APP_ID: ${{ secrets.API_NG_APP_ID }}
+          API_NG_ENC_KEY: ${{ secrets.API_NG_ENC_KEY }}
+        run: |
+          mkdir -p .cache/hxcpp export
+          KEYSTORE_FILE="$RUNNER_TEMP/funkin.keystore"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          else
+            KEYSTORE_ALIAS=funkin
+            KEYSTORE_PASSWORD=funkinci
+            keytool -genkeypair -v -keystore "$KEYSTORE_FILE" -alias "$KEYSTORE_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KEYSTORE_PASSWORD" -keypass "$KEYSTORE_PASSWORD" -dname "CN=BrenoPorts, O=BrenoPorts, C=BR" > /dev/null
+          fi
+          {
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE"
+            echo "KEYSTORE_ALIAS=$KEYSTORE_ALIAS"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            [ -n "$API_NG_APP_ID" ] && echo "API_NG_APP_ID=$API_NG_APP_ID"
+            [ -n "$API_NG_ENC_KEY" ] && echo "API_NG_ENC_KEY=$API_NG_ENC_KEY"
+          } > .env
+
+      - name: Build game
+        run: |
+          DEFINES="-DNO_FEATURE_MOBILE_ADVERTISEMENTS -DNO_FEATURE_MOBILE_IAP -DFEATURE_APK_MODS"
+          if [ "${{ github.event.inputs.exclude-armv7 }}" = "true" ]; then
+            DEFINES="$DEFINES -DEXCLUDE_ARMV7"
+          fi
+          DEFINES="$DEFINES ${{ github.event.inputs.extra-defines }}"
+          haxelib run lime build android -$BUILD_TYPE --times $DEFINES
+          haxelib run hxcpp cache list || true
+
+      - name: Save hxcpp compile cache
+        if: always() && github.event_name != 'pull_request' && github.event.inputs.clean-caches != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/hxcpp
+          key: hxcpp-android-${{ env.CACHE_VERSION }}-${{ env.BUILD_TYPE }}-${{ steps.keys.outputs.abis }}-${{ steps.keys.outputs.hmm }}-${{ github.sha }}
+
+      - name: Save ASTC textures
+        if: always() && env.BUILD_TYPE == 'release' && github.event_name != 'pull_request' && hashFiles('astc-textures/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: astc-textures
+          key: astc-${{ env.CACHE_VERSION }}-${{ steps.keys.outputs.astc }}-${{ steps.keys.outputs.assets }}
+
+      - name: Collect APK
+        run: |
+          mkdir -p dist
+          find "export/$BUILD_TYPE/android/bin" -name '*.apk' -path '*outputs*' -exec cp {} dist/ \;
+          ls -la dist
+          {
+            echo "### APK"
+            echo
+            for apk in dist/*.apk; do
+              echo "- \`$(basename "$apk")\` · $(du -h "$apk" | cut -f1)"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: funkin-android-${{ env.BUILD_TYPE }}
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Upload optimizer report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: optimizer-report
+          path: export/optimizer-report.json
+          if-no-files-found: ignore
