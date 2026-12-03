@@ -310,3 +310,57 @@ jobs:
           name: optimizer-report
           path: export/optimizer-report.json
           if-no-files-found: ignore
+
+  prerelease:
+    name: Publish pre-release
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download APK
+        uses: actions/download-artifact@v4
+        with:
+          name: funkin-android-${{ github.event.inputs.build-type || 'release' }}
+          path: dist
+
+      - name: Prepare release info
+        id: info
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "tag=build-${GITHUB_RUN_NUMBER}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "name=Build #${GITHUB_RUN_NUMBER} (${SHORT_SHA})" >> "$GITHUB_OUTPUT"
+          for apk in dist/*.apk; do
+            mv "$apk" "dist/Funkin-${SHORT_SHA}-$(basename "$apk")"
+          done
+          {
+            echo "Automatic pre-release for commit [\`${SHORT_SHA}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})."
+            echo
+            echo "**Build type:** ${{ github.event.inputs.build-type || 'release' }}"
+            echo
+            if [ -n "$COMMIT_MESSAGE" ]; then
+              echo "### Commit"
+              echo
+              echo '```'
+              echo "$COMMIT_MESSAGE"
+              echo '```'
+            fi
+          } > release-notes.md
+
+      - name: Publish pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.info.outputs.tag }}
+          name: ${{ steps.info.outputs.name }}
+          target_commitish: ${{ github.sha }}
+          body_path: release-notes.md
+          prerelease: true
+          make_latest: false
+          files: dist/*.apk
+          fail_on_unmatched_files: true
